@@ -1,11 +1,12 @@
-import { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect, useCallback } from "react";
 import { useFreighter } from "./hooks/useFreighter";
 import { motion, AnimatePresence } from "motion/react";
 import { Client, networks } from "lancerstell";
+import WorkTimer from "./components/WorkTimer";
 
 // Constants
 const RPC_URL = "https://soroban-testnet.stellar.org";
-const NATIVE_XLM = "CB64D3G7SM2RTH6ISGGVGONL6YKMEG4QGMROBPMTV6WKOU56MBQGEXPE"; // Dummy address or native wrap
+const NATIVE_XLM = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"; // Official Stellar Testnet XLM Contract
 
 export default function App() {
   const { address, connectWallet, error: walletError, network, signTx } = useFreighter();
@@ -23,6 +24,18 @@ export default function App() {
   const [description, setDescription] = useState("");
   const [budget, setBudget] = useState("");
   const [bidPrice, setBidPrice] = useState("");
+  const [hourlyRate, setHourlyRate] = useState("");
+  
+  // Tracking
+  const [logHours, setLogHours] = useState("");
+  const [approveHours, setApproveHours] = useState("");
+
+  // Accept Bid
+  const [acceptFreelancer, setAcceptFreelancer] = useState("");
+
+  // On-chain projects
+  const [projects, setProjects] = useState<any[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(false);
 
   // Initialize Client
   const client = useMemo(() => {
@@ -34,6 +47,63 @@ export default function App() {
       signTransaction: signTx, // Use hook's signTx
     });
   }, [address, signTx]);
+
+  // Fetch all projects from on-chain
+  const fetchProjects = useCallback(async () => {
+    setLoadingProjects(true);
+    try {
+      const countTx = await client.get_project_count();
+      const count = countTx.result;
+      const fetched: any[] = [];
+      for (let i = 1; i <= count; i++) {
+        try {
+          const projTx = await client.get_project({ project_id: i });
+          const p = projTx.result;
+
+          // Fetch bidders for this project
+          let bidders: any[] = [];
+          try {
+            const biddersTx = await client.get_bidders({ project_id: i });
+            const bidderAddresses = biddersTx.result;
+            for (const addr of bidderAddresses) {
+              try {
+                const bidTx = await client.get_bid({ project_id: i, freelancer: addr.toString() });
+                const b = bidTx.result;
+                bidders.push({
+                  freelancer: addr.toString(),
+                  price: b.price,
+                  hourly_rate: b.hourly_rate,
+                });
+              } catch { /* skip */ }
+            }
+          } catch { /* no bids yet */ }
+
+          fetched.push({
+            id: i,
+            title: p.title.toString(),
+            description: p.description.toString(),
+            budget: p.budget,
+            state: p.state,
+            client: p.client.toString(),
+            hourly_rate: p.hourly_rate,
+            total_hours_logged: p.total_hours_logged,
+            total_hours_approved: p.total_hours_approved,
+            selected_freelancer: p.selected_freelancer,
+            bidders,
+          });
+        } catch { /* skip if project not found */ }
+      }
+      setProjects(fetched);
+    } catch (err) {
+      console.error("Failed to fetch projects", err);
+    } finally {
+      setLoadingProjects(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    fetchProjects();
+  }, [fetchProjects]);
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,16 +124,17 @@ export default function App() {
         token: NATIVE_XLM, // For this demo
       });
 
-      const { result, response } = await tx.signAndSend();
-      console.log("Project Created ID:", result);
-      setTxHash(response.hash);
+      const sentTx = await tx.signAndSend();
+      console.log("Project Created ID:", sentTx.result);
+      setTxHash(sentTx.sendTransactionResponse?.hash || "unknown");
       
       // Cleanup
       setIsModalOpen(false);
       setTitle("");
       setDescription("");
       setBudget("");
-      alert(`Success! Project ID: ${result} created.`);
+      alert(`Success! Project ID: ${sentTx.result} created.`);
+      fetchProjects(); // Refresh list
     } catch (err: any) {
       console.error(err);
       alert(err.message || "Failed to create project");
@@ -82,25 +153,84 @@ export default function App() {
 
     try {
       const priceBigInt = BigInt(parseFloat(bidPrice) * 10_000_000);
+      const hourlyRateBigInt = BigInt(parseFloat(hourlyRate) * 10_000_000);
       
       const tx = await client.submit_bid({
         project_id: selectedProjectId,
         freelancer: address,
         price: priceBigInt,
+        hourly_rate: hourlyRateBigInt,
       });
 
-      const { response } = await tx.signAndSend();
-      setTxHash(response.hash);
+      const sentTx = await tx.signAndSend();
+      setTxHash(sentTx.sendTransactionResponse?.hash || "unknown");
       
       setIsBidModalOpen(false);
       setBidPrice("");
+      setHourlyRate("");
       alert(`Success! Bid submitted for Project #${selectedProjectId}`);
+      fetchProjects();
     } catch (err: any) {
       console.error(err);
       alert(err.message || "Failed to submit bid");
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleLogHoursAction = async (pid: number, hoursToLog?: number) => {
+    if (!address) return connectWallet();
+    const hours = hoursToLog || parseInt(logHours);
+    if (!hours || hours <= 0) return alert("Invalid hours");
+    setLoading(true); setTxHash(null);
+    try {
+      const tx = await client.log_hours({ project_id: pid, freelancer: address, hours });
+      const sentTx = await tx.signAndSend();
+      setTxHash(sentTx.sendTransactionResponse?.hash || "unknown");
+      alert(`Successfully logged ${hours} hour(s)!`);
+    } catch (e: any) { alert(e.message); }
+    finally { setLoading(false); }
+  };
+
+  const handleApproveHoursAction = async (pid: number) => {
+    if (!address) return connectWallet();
+    setLoading(true); setTxHash(null);
+    try {
+      const tx = await client.approve_and_pay_hours({ project_id: pid, client: address, hours: parseInt(approveHours) });
+      const sentTx = await tx.signAndSend();
+      setTxHash(sentTx.sendTransactionResponse?.hash || "unknown");
+      alert("Successfully approved and paid!");
+    } catch (e: any) { alert(e.message); }
+    finally { setLoading(false); fetchProjects(); }
+  };
+
+  const handleAcceptBid = async (pid: number, freelancerAddr?: string) => {
+    if (!address) return connectWallet();
+    const fl = freelancerAddr || acceptFreelancer.trim();
+    if (!fl) return alert("Enter freelancer address");
+    setLoading(true); setTxHash(null);
+    try {
+      const tx = await client.accept_bid({ project_id: pid, client: address, freelancer: fl });
+      const sentTx = await tx.signAndSend();
+      setTxHash(sentTx.sendTransactionResponse?.hash || "unknown");
+      setAcceptFreelancer("");
+      alert("Bid accepted! Funds moved to escrow. Project is now In Progress.");
+      fetchProjects();
+    } catch (e: any) { alert(e.message); }
+    finally { setLoading(false); }
+  };
+
+  const handleMarkCompleted = async (pid: number) => {
+    if (!address) return connectWallet();
+    setLoading(true); setTxHash(null);
+    try {
+      const tx = await client.mark_completed({ project_id: pid, client: address });
+      const sentTx = await tx.signAndSend();
+      setTxHash(sentTx.sendTransactionResponse?.hash || "unknown");
+      alert("Project marked as completed! Remaining funds settled.");
+      fetchProjects();
+    } catch (e: any) { alert(e.message); }
+    finally { setLoading(false); }
   };
 
   return (
@@ -184,33 +314,215 @@ export default function App() {
                 ))}
               </div>
 
-              <div className="grid sm:grid-cols-2 gap-6">
-                {[
-                  { id: 1, title: "Soroban AMM Integration", budget: "2,500 XLM", tags: ["Rust", "Defi"] },
-                  { id: 2, title: "Freelance UI Overhaul", budget: "1,200 XLM", tags: ["Design", "React"] }
-                ].map((p, idx) => (
-                  <div key={idx} className="p-8 rounded-3xl bg-white/[0.03] border border-white/5 hover:border-indigo-500/30 transition-all group">
-                    <div className="space-y-5">
-                      <div className="flex gap-2">
-                        {p.tags.map(t => <span key={t} className="text-[10px] uppercase tracking-widest py-1 px-2 rounded-md bg-white/5 text-slate-400">{t}</span>)}
-                      </div>
-                      <h3 className="text-2xl font-bold group-hover:text-indigo-400 transition-colors">{p.title}</h3>
-                      <div className="flex items-center justify-between pt-4 border-t border-white/5">
-                        <span className="font-mono text-xl font-bold text-white">{p.budget}</span>
-                        <button 
-                          onClick={() => {
-                            setSelectedProjectId(p.id);
-                            setIsBidModalOpen(true);
-                          }}
-                          className="text-sm font-bold opacity-60 hover:opacity-100 transition-opacity"
-                        >
-                          Bid Now &rarr;
-                        </button>
-                      </div>
+              {loadingProjects ? (
+                <div className="text-center py-12 text-slate-500">Loading bounties from blockchain...</div>
+              ) : (() => {
+                // Filter based on tab
+                const displayProjects = activeTab === 'explore'
+                  ? projects
+                  : projects.filter(p => {
+                      if (!address) return false;
+                      const isOwner = p.client === address;
+                      const isFreelancer = p.selected_freelancer && p.selected_freelancer === address;
+                      return isOwner || isFreelancer;
+                    });
+
+                if (displayProjects.length === 0) {
+                  return (
+                    <div className="text-center py-12 text-slate-500">
+                      <p className="text-lg">{activeTab === 'explore' ? 'No bounties yet.' : 'No active projects.'}</p>
+                      <p className="text-sm mt-2">
+                        {activeTab === 'explore'
+                          ? 'Be the first \u2014 click "Post a Project" above!'
+                          : 'Post a bounty or bid on one to get started.'}
+                      </p>
                     </div>
+                  );
+                }
+
+                return (
+                  <div className="grid sm:grid-cols-2 gap-6">
+                    {displayProjects.map((p) => {
+                      const budgetXlm = (Number(p.budget) / 10_000_000).toFixed(2);
+                      const stateLabels = ['Open', 'In Progress', 'Completed', 'Canceled'];
+                      const stateColors = ['bg-emerald-500/20 text-emerald-400', 'bg-amber-500/20 text-amber-400', 'bg-blue-500/20 text-blue-400', 'bg-red-500/20 text-red-400'];
+                      const stateIdx = typeof p.state === 'number' ? p.state : 0;
+                      const isOwner = address && p.client === address;
+                      const isFreelancer = address && p.selected_freelancer === address;
+                      const hourlyRateXlm = (Number(p.hourly_rate) / 10_000_000).toFixed(2);
+                      const totalPaid = ((p.total_hours_approved) * Number(p.hourly_rate) / 10_000_000).toFixed(2);
+
+                      return (
+                        <div key={p.id} className="p-8 rounded-3xl bg-white/[0.03] border border-white/5 hover:border-indigo-500/30 transition-all group">
+                          <div className="space-y-5">
+                            {/* Badges */}
+                            <div className="flex flex-wrap gap-2 items-center">
+                              <span className={`text-[10px] uppercase tracking-widest py-1 px-2 rounded-md ${stateColors[stateIdx]}`}>{stateLabels[stateIdx]}</span>
+                              <span className="text-[10px] uppercase tracking-widest py-1 px-2 rounded-md bg-white/5 text-slate-400">#{p.id}</span>
+                              {isOwner && <span className="text-[10px] uppercase tracking-widest py-1 px-2 rounded-md bg-indigo-500/20 text-indigo-400">Client (You)</span>}
+                              {isFreelancer && <span className="text-[10px] uppercase tracking-widest py-1 px-2 rounded-md bg-purple-500/20 text-purple-400">Freelancer (You)</span>}
+                              {Number(p.hourly_rate) > 0
+                                ? <span className="text-[10px] uppercase tracking-widest py-1 px-2 rounded-md bg-cyan-500/20 text-cyan-400">Hourly</span>
+                                : <span className="text-[10px] uppercase tracking-widest py-1 px-2 rounded-md bg-white/5 text-slate-400">Fixed Price</span>
+                              }
+                            </div>
+
+                            <h3 className="text-2xl font-bold group-hover:text-indigo-400 transition-colors">{p.title}</h3>
+                            <p className="text-sm text-slate-400 line-clamp-2">{p.description}</p>
+
+                            {/* === EXPLORE TAB === */}
+                            {activeTab === 'explore' ? (
+                              <div className="flex items-center justify-between pt-4 border-t border-white/5">
+                                <span className="font-mono text-xl font-bold text-white">{budgetXlm} XLM</span>
+                                {stateIdx === 0 && (
+                                  <button
+                                    onClick={() => { setSelectedProjectId(p.id); setIsBidModalOpen(true); }}
+                                    className="text-sm font-bold opacity-60 hover:opacity-100 transition-opacity"
+                                  >
+                                    Bid Now &rarr;
+                                  </button>
+                                )}
+                              </div>
+                            ) : (
+                              /* === MY SHIPMENTS TAB === */
+                              <div className="space-y-4 pt-4 border-t border-white/5">
+                                {/* Tracking Stats */}
+                                {Number(p.hourly_rate) > 0 && stateIdx >= 1 && (
+                                  <div className="p-4 rounded-xl bg-white/[0.02] border border-white/5 space-y-2">
+                                    <div className="text-xs font-bold uppercase tracking-widest text-slate-500 mb-2">Tracking Dashboard</div>
+                                    <div className="grid grid-cols-2 gap-3">
+                                      <div>
+                                        <div className="text-2xl font-bold text-white">{p.total_hours_logged}h</div>
+                                        <div className="text-[10px] uppercase text-slate-500">Hours Logged</div>
+                                      </div>
+                                      <div>
+                                        <div className="text-2xl font-bold text-emerald-400">{p.total_hours_approved}h</div>
+                                        <div className="text-[10px] uppercase text-slate-500">Hours Approved</div>
+                                      </div>
+                                      <div>
+                                        <div className="text-lg font-bold text-white">{hourlyRateXlm} XLM</div>
+                                        <div className="text-[10px] uppercase text-slate-500">Rate / Hour</div>
+                                      </div>
+                                      <div>
+                                        <div className="text-lg font-bold text-emerald-400">{totalPaid} XLM</div>
+                                        <div className="text-[10px] uppercase text-slate-500">Total Paid</div>
+                                      </div>
+                                    </div>
+                                    {/* Progress bar */}
+                                    <div className="mt-2">
+                                      <div className="h-2 bg-white/5 rounded-full overflow-hidden">
+                                        <div
+                                          className="h-full bg-gradient-to-r from-indigo-500 to-emerald-500 rounded-full transition-all"
+                                          style={{ width: `${p.total_hours_logged > 0 ? (p.total_hours_approved / p.total_hours_logged * 100) : 0}%` }}
+                                        />
+                                      </div>
+                                      <div className="text-[10px] text-slate-500 mt-1">Approved: {p.total_hours_logged > 0 ? Math.round(p.total_hours_approved / p.total_hours_logged * 100) : 0}%</div>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* OPEN: Client can accept bids */}
+                                {stateIdx === 0 && isOwner && (
+                                  <div className="p-4 rounded-xl bg-amber-500/5 border border-amber-500/20 space-y-3">
+                                    <div className="text-xs font-bold text-amber-400 uppercase">Incoming Bids</div>
+                                    {(!p.bidders || p.bidders.length === 0) ? (
+                                      <p className="text-xs text-slate-400">No bids yet. Share your bounty to attract freelancers!</p>
+                                    ) : (
+                                      <div className="space-y-2">
+                                        {p.bidders.map((bid: any, idx: number) => (
+                                          <div key={idx} className="flex items-center justify-between p-3 bg-white/[0.03] border border-white/5 rounded-lg">
+                                            <div className="space-y-1 min-w-0 flex-1">
+                                              <div className="font-mono text-xs text-slate-300 truncate">{bid.freelancer}</div>
+                                              <div className="flex gap-3 text-[10px] text-slate-500">
+                                                <span>Price: {(Number(bid.price) / 10_000_000).toFixed(2)} XLM</span>
+                                                <span>Rate: {(Number(bid.hourly_rate) / 10_000_000).toFixed(2)} XLM/hr</span>
+                                              </div>
+                                            </div>
+                                            <button
+                                              onClick={() => handleAcceptBid(p.id, bid.freelancer)}
+                                              disabled={loading}
+                                              className="ml-3 px-4 py-2 bg-amber-500 hover:bg-amber-600 text-sm font-bold rounded-lg transition-colors disabled:opacity-50 shrink-0"
+                                            >
+                                              Accept
+                                            </button>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+
+                                {/* OPEN: Show bids on explore too (non-owner view) */}
+                                {stateIdx === 0 && !isOwner && p.bidders && p.bidders.length > 0 && (
+                                  <div className="text-xs text-slate-500">{p.bidders.length} bid(s) submitted</div>
+                                )}
+
+                                {/* IN PROGRESS: Freelancer logs hours */}
+                                {stateIdx === 1 && isFreelancer && (
+                                  <WorkTimer
+                                    projectId={p.id}
+                                    loading={loading}
+                                    onSubmitHours={(pid, hours, _proofImages) => {
+                                      handleLogHoursAction(pid, hours);
+                                    }}
+                                  />
+                                )}
+
+                                {/* IN PROGRESS: Client approves hours + can mark complete */}
+                                {stateIdx === 1 && isOwner && (
+                                  <>
+                                    <div className="p-4 rounded-xl bg-emerald-500/5 border border-emerald-500/20 space-y-3">
+                                      <div className="text-xs font-bold text-emerald-400 uppercase">Approve & Pay Hours</div>
+                                      <p className="text-xs text-slate-400">
+                                        {p.total_hours_logged - p.total_hours_approved > 0
+                                          ? `${p.total_hours_logged - p.total_hours_approved} hours pending your approval.`
+                                          : 'No pending hours to approve.'}
+                                      </p>
+                                      {p.total_hours_logged - p.total_hours_approved > 0 && (
+                                        <div className="flex gap-2">
+                                          <input
+                                            type="number" min="1"
+                                            max={p.total_hours_logged - p.total_hours_approved}
+                                            placeholder="Hours"
+                                            value={approveHours} onChange={e => setApproveHours(e.target.value)}
+                                            className="w-24 px-3 py-2 bg-white/5 border border-white/10 rounded-lg text-sm"
+                                          />
+                                          <button
+                                            onClick={() => handleApproveHoursAction(p.id)}
+                                            disabled={loading}
+                                            className="px-4 py-2 bg-emerald-500 hover:bg-emerald-600 text-sm font-bold rounded-lg transition-colors disabled:opacity-50"
+                                          >
+                                            Approve & Pay
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                    <button
+                                      onClick={() => handleMarkCompleted(p.id)}
+                                      disabled={loading}
+                                      className="w-full py-3 rounded-xl bg-blue-500/10 border border-blue-500/20 text-blue-400 text-sm font-bold hover:bg-blue-500/20 transition-colors disabled:opacity-50"
+                                    >
+                                      Mark as Completed & Settle
+                                    </button>
+                                  </>
+                                )}
+
+                                {/* COMPLETED */}
+                                {stateIdx === 2 && (
+                                  <div className="p-4 rounded-xl bg-blue-500/5 border border-blue-500/20 text-center">
+                                    <div className="text-blue-400 font-bold">\u2705 Project Completed</div>
+                                    <div className="text-xs text-slate-500 mt-1">All funds have been settled.</div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                ))}
-              </div>
+                );
+              })()}
             </section>
           </div>
 
@@ -312,10 +624,17 @@ export default function App() {
               <p className="text-slate-400 text-sm mb-6">Offering services for Project #{selectedProjectId}</p>
               <form onSubmit={handleSubmitBid} className="space-y-6">
                 <div className="space-y-2">
-                  <label className="text-xs font-bold uppercase tracking-widest opacity-40">Your Price (XLM)</label>
+                  <label className="text-xs font-bold uppercase tracking-widest opacity-40">Your Price (Max Budget in XLM)</label>
                   <input required type="number" step="0.0000001" value={bidPrice} onChange={e => setBidPrice(e.target.value)}
                     className="w-full bg-white/5 border border-white/10 rounded-2xl px-6 py-4 focus:outline-none focus:border-indigo-500 transition-colors"
                     placeholder="e.g. 450"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="text-xs font-bold uppercase tracking-widest opacity-40">Hourly Rate (XLM / hr)</label>
+                  <input required type="number" step="0.0000001" value={hourlyRate} onChange={e => setHourlyRate(e.target.value)}
+                    className="w-full bg-white/5 border border-white/10 rounded-2xl px-6 py-4 focus:outline-none focus:border-indigo-500 transition-colors"
+                    placeholder="e.g. 10 (Set 0 for fixed price)"
                   />
                 </div>
                 
