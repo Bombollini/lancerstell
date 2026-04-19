@@ -3,6 +3,7 @@ import { useFreighter } from "./hooks/useFreighter";
 import { motion, AnimatePresence } from "motion/react";
 import { Client, networks } from "lancerstell";
 import WorkTimer from "./components/WorkTimer";
+import DocsModal from "./components/DocsModal";
 
 // Constants
 const RPC_URL = "https://soroban-testnet.stellar.org";
@@ -15,6 +16,7 @@ export default function App() {
   // UI States
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isBidModalOpen, setIsBidModalOpen] = useState(false);
+  const [isDocsOpen, setIsDocsOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
   const [txHash, setTxHash] = useState<string | null>(null);
@@ -295,7 +297,10 @@ export default function App() {
                 >
                   Post a Project
                 </button>
-                <button className="px-8 py-4 rounded-full bg-white/5 border border-white/10 font-bold hover:bg-white/10 transition-colors">
+                <button 
+                  onClick={() => setIsDocsOpen(true)}
+                  className="px-8 py-4 rounded-full bg-white/5 border border-white/10 font-bold hover:bg-white/10 transition-colors"
+                >
                   Documentation
                 </button>
               </div>
@@ -649,6 +654,10 @@ export default function App() {
               </form>
             </motion.div>
           </div>
+        )}
+
+        {isDocsOpen && (
+          <DocsModal onClose={() => setIsDocsOpen(false)} />
         )}
       </AnimatePresence>
     </div>
